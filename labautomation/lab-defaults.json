@@ -1,0 +1,16 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/MicroHack/refs/heads/main/lab-defaults-schema.json",
+  "groups": ["M365-E5-Users"],
+  "deploymentType": "resourcegroup",
+  "labsPerSubscription": 100,
+  "preferredLocation": "swedencentral",
+  "estimatedDailyCostsUsd": 1,
+  "estimatedSharedDeploymentDailyCostsUsd": 0,
+  "Quality": "Testing",
+  "contentPreparation": {
+    "banners": {
+      "challenges": { "download": false, "parentReadme": true },
+      "solutions": { "download": false, "parentReadme": true }
+    }
+  }
+}
