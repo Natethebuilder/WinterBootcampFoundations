@@ -16,8 +16,9 @@ Tenant                                User
 <Lab tenant ID from the dashboard>    <lab account from the dashboard>
 ```
 
-The lab account can see one subscription: the platform gives each lab an empty resource
-group. Nothing in it is needed for Foundations.
+The lab account can see one subscription, as Reader. The platform gives each participant an
+empty resource group, and the lab makes them its Reader, not its Owner, so they can't create
+Azure resources. Foundations needs none.
 
 `fab auth status` starts with `✓ Logged in to app.fabric.microsoft.com` and lists:
 

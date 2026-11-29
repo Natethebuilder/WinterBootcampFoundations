@@ -133,7 +133,8 @@ Coach guides: expected output, decision points, common failures and fixes.
 ## For organizers
 
 The lab automation in the repository's `labautomation` folder puts the **Lab tenant ID** and
-**Fabric portal** on each participant's dashboard and deploys nothing. Its README covers lab
-accounts, licences, the sign-in requirements for the lab tenant and local testing. The folder
-is not published to participants or coaches.
+**Fabric portal** on each participant's dashboard and makes participants Readers, not Owners, of
+their empty resource group. It deploys nothing. Its README covers lab accounts, licences, the
+sign-in requirements for the lab tenant and local testing. The folder is not published to
+participants or coaches.
 

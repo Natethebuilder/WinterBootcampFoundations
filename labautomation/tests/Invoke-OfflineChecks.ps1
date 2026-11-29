@@ -129,11 +129,16 @@ Write-Check ($null -ne $hookAst.ParamBlock -and
     ($hookAst.ParamBlock.Extent.Text -replace "`r`n", "`n") -ceq ($documentedParamBlock -replace "`r`n", "`n")) 'deploy-lab.ps1 param block is identical to the contract'
 Write-Check ($null -ne $hookAst.ParamBlock -and $hookAst.ParamBlock.Attributes.Count -eq 0) 'deploy-lab.ps1 param block has no attributes'
 
-$allowedHookCommands = @('Get-AzContext', 'Set-StrictMode', 'Test-LabGuid', 'Where-Object', 'Write-Host', 'Write-LabLog', 'Write-Warning')
+$allowedHookCommands = @(
+    'ConvertFrom-Json', 'ConvertTo-Json', 'ForEach-Object', 'Get-AzContext', 'Get-Command', 'Get-LabRoleAssignment',
+    'Get-Random', 'Invoke-AzRestMethod', 'Invoke-LabArmRequest', 'Out-Null', 'Select-Object', 'Set-StrictMode',
+    'Start-Sleep', 'Test-LabGuid', 'Update-MhhToken', 'Wait-LabRoleAssignment', 'Where-Object', 'Write-Host',
+    'Write-LabLog', 'Write-Warning'
+)
 $hookCommands = @($hookAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true) |
-        ForEach-Object { $_.GetCommandName() } | Sort-Object -Unique)
+        ForEach-Object { $_.GetCommandName() } | Where-Object { $_ } | Sort-Object -Unique)
 $unexpected = @($hookCommands | Where-Object { $_ -notin $allowedHookCommands })
-Write-Check ($unexpected.Count -eq 0) 'deploy-lab.ps1 calls only Get-AzContext and logging commands' -Detail ($unexpected -join ', ')
+Write-Check ($unexpected.Count -eq 0) 'deploy-lab.ps1 uses no deployment command: only the Az context, token refresh, the ARM REST API and logging' -Detail ($unexpected -join ', ')
 
 $defaultsText = Get-Content -Raw -LiteralPath $defaultsPath
 $defaults = $defaultsText | ConvertFrom-Json -AsHashtable
@@ -159,16 +164,162 @@ else {
 # ------------------------------------------------------------------
 Write-Host "`n3. deploy-lab.ps1 against mocks" -ForegroundColor Cyan
 $labTenant = '72f988bf-0000-4000-8000-000000000001'
+$labSubscription = 'b3c4d5e6-0000-4000-8000-000000000003'
+$labGroup = 'rg-foundations-lab-01'
 $labUser = 'a1b2c3d4-0000-4000-8000-000000000002'
-$fakeState = @{
-    Context   = $null
-    Forbidden = [System.Collections.Generic.List[string]]::new()
+$secondUser = 'a1b2c3d4-0000-4000-8000-000000000004'
+$otherPrincipal = 'c5d6e7f8-0000-4000-8000-000000000005'
+$platformPrincipal = 'd7e8f9a0-0000-4000-8000-000000000006'
+$subscriptionScope = "/subscriptions/$labSubscription"
+# ARM can return another casing than the hook builds, so the mock uses 'resourcegroups'.
+$groupScope = "/subscriptions/$labSubscription/resourcegroups/$labGroup"
+$roles = @{
+    Owner                   = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'
+    Contributor             = 'b24988ac-6180-42a0-ab88-20f7382dd24c'
+    UserAccessAdministrator = '18d7d88d-d35e-4fb5-a5c3-7773c20a72d9'
+    RbacAdministrator       = 'f58310d9-a9f6-439a-9e8d-f62e7b41a168'
+    Reader                  = 'acdd72a7-3385-48ef-bd42-f606fba81ae7'
+    StorageBlobDataReader   = '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'
 }
-Set-Item -Path function:Get-AzContext -Value { $fakeState.Context }
+$roleNames = @{}
+foreach ($key in $roles.Keys) { $roleNames[$roles[$key]] = $key }
+
+$arm = @{
+    Context        = $null
+    Assignments    = [System.Collections.Generic.List[object]]::new()
+    Calls          = [System.Collections.Generic.List[string]]::new()
+    Sleeps         = [System.Collections.Generic.List[int]]::new()
+    Forbidden      = [System.Collections.Generic.List[string]]::new()
+    TokenRefreshes = 0
+    CallsAtRefresh = -1
+    TokenFresh     = $false
+    Unrefreshed    = 0
+    ContextReads   = 0
+    Throttle       = 0
+    DeleteMode     = 'Remove'
+    PutConflict    = $false
+}
+
+function ConvertTo-MockAssignment {
+    param([string]$Principal, [string]$Role, [string]$Scope)
+    $name = [guid]::NewGuid().ToString()
+    # ARM returns role definition IDs both with and without the subscription prefix.
+    $definition = "/providers/Microsoft.Authorization/roleDefinitions/$Role"
+    if ($Scope -like '/subscriptions/*/*') { $definition = "/subscriptions/$labSubscription$definition" }
+    return [pscustomobject]@{
+        Id               = "$Scope/providers/Microsoft.Authorization/roleAssignments/$name"
+        Name             = $name
+        Principal        = $Principal
+        RoleId           = $Role
+        RoleDefinitionId = $definition
+        Scope            = $Scope
+    }
+}
+
+function Initialize-MockArm {
+    param([object[]]$Assignments = @())
+    $arm.Context = [pscustomobject]@{ Tenant = [pscustomobject]@{ Id = $labTenant } }
+    $arm.Assignments.Clear()
+    foreach ($assignment in $Assignments) { $arm.Assignments.Add($assignment) }
+    $arm.Calls.Clear()
+    $arm.Sleeps.Clear()
+    $arm.TokenRefreshes = 0
+    $arm.CallsAtRefresh = -1
+    $arm.TokenFresh = $false
+    $arm.Unrefreshed = 0
+    $arm.ContextReads = 0
+    $arm.Throttle = 0
+    $arm.DeleteMode = 'Remove'
+    $arm.PutConflict = $false
+}
+
+function ConvertTo-MockResponse {
+    param([int]$StatusCode, [object]$Body = $null)
+    $content = ''
+    if ($null -ne $Body) { $content = $Body | ConvertTo-Json -Depth 6 -Compress }
+    return [pscustomobject]@{ StatusCode = $StatusCode; Content = $content; Headers = $null }
+}
+
+function Get-MockRole {
+    # The role names a principal holds at exactly the scope, sorted and comma-separated.
+    param([string]$Principal, [string]$Scope)
+    return (@($arm.Assignments | Where-Object { $_.Principal -eq $Principal -and $_.Scope -eq $Scope } |
+                ForEach-Object { $roleNames[$_.RoleId] } | Sort-Object) -join ',')
+}
+
+function Get-MockCallCount {
+    param([string]$Method)
+    return @(@($arm.Calls) -like "$Method *").Count
+}
+
+function Test-OnlyGroupRoleCall {
+    # Every Azure call reads or changes role assignments at the participant's resource group.
+    $prefix = "$groupScope/providers/Microsoft.Authorization/roleAssignments"
+    return (@($arm.Calls | Where-Object { ($_ -split ' ', 2)[1] -notlike "$prefix*" }).Count -eq 0)
+}
+
+Set-Item -Path function:Get-AzContext -Value { $arm.ContextReads++; $arm.Context }
+Set-Item -Path function:Update-MhhToken -Value {
+    $arm.TokenRefreshes++
+    $arm.TokenFresh = $true
+    if ($arm.CallsAtRefresh -lt 0) { $arm.CallsAtRefresh = $arm.Calls.Count }
+}
+Set-Item -Path function:Start-Sleep -Value { param([int]$Seconds) $arm.Sleeps.Add($Seconds) }
+Set-Item -Path function:Invoke-AzRestMethod -Value {
+    param([string]$Path, [string]$Method = 'GET', [string]$Payload = '')
+    $arm.Calls.Add("$Method $Path")
+    # The platform asks for a token refresh before each call in a retry or waiting loop.
+    if (-not $arm.TokenFresh) { $arm.Unrefreshed++ }
+    $arm.TokenFresh = $false
+    if ($arm.Throttle -gt 0) {
+        $arm.Throttle--
+        return ConvertTo-MockResponse -StatusCode 429 -Body @{ error = @{ code = 'TooManyRequests' } }
+    }
+    $resource, $query = $Path -split '\?', 2
+    switch ($Method) {
+        'GET' {
+            if ([uri]::UnescapeDataString([string]$query) -notmatch "principalId eq '([0-9a-fA-F-]{36})'") {
+                return ConvertTo-MockResponse -StatusCode 400 -Body @{ error = @{ code = 'InvalidFilter' } }
+            }
+            $principal = $Matches[1]
+            $items = @($arm.Assignments | Where-Object { $_.Principal -eq $principal } | ForEach-Object {
+                    @{
+                        id         = $_.Id
+                        name       = $_.Name
+                        type       = 'Microsoft.Authorization/roleAssignments'
+                        properties = @{ roleDefinitionId = $_.RoleDefinitionId; principalId = $_.Principal; principalType = 'User'; scope = $_.Scope }
+                    }
+                })
+            return ConvertTo-MockResponse -StatusCode 200 -Body @{ value = $items }
+        }
+        'DELETE' {
+            $match = @($arm.Assignments | Where-Object { $_.Id -eq $resource })
+            if ($match.Count -eq 0) { return ConvertTo-MockResponse -StatusCode 204 }
+            if ($arm.DeleteMode -eq 'Forbidden') { return ConvertTo-MockResponse -StatusCode 403 -Body @{ error = @{ code = 'AuthorizationFailed' } } }
+            if ($arm.DeleteMode -eq 'Remove') { [void]$arm.Assignments.Remove($match[0]) }
+            return ConvertTo-MockResponse -StatusCode 200 -Body @{ id = $resource }
+        }
+        'PUT' {
+            $properties = ($Payload | ConvertFrom-Json).properties
+            $scope = ($resource -split '/providers/Microsoft.Authorization/roleAssignments/', 2)[0]
+            $role = ([string]$properties.roleDefinitionId).Split('/')[-1]
+            $assignment = ConvertTo-MockAssignment -Principal $properties.principalId -Role $role -Scope $scope
+            $exists = @($arm.Assignments | Where-Object { $_.Principal -eq $assignment.Principal -and $_.RoleId -eq $role -and $_.Scope -eq $scope }).Count -gt 0
+            if ($arm.PutConflict -or $exists) {
+                # Someone else created the same assignment first.
+                if (-not $exists) { $arm.Assignments.Add($assignment) }
+                return ConvertTo-MockResponse -StatusCode 409 -Body @{ error = @{ code = 'RoleAssignmentExists' } }
+            }
+            $arm.Assignments.Add($assignment)
+            return ConvertTo-MockResponse -StatusCode 201 -Body @{ id = $assignment.Id }
+        }
+    }
+    return ConvertTo-MockResponse -StatusCode 405
+}
 foreach ($name in @('Connect-AzAccount', 'Set-AzContext', 'New-AzResourceGroup', 'New-AzResourceGroupDeployment',
-        'New-AzResource', 'Invoke-AzRestMethod', 'Get-AzAccessToken', 'Get-MhhLabUser', 'Update-MhhToken',
-        'Invoke-MhhDeploymentWithRegionFallback', 'az', 'fab')) {
-    Set-Item -Path "function:$name" -Value ([scriptblock]::Create("`$fakeState.Forbidden.Add('$name')"))
+        'New-AzResource', 'Get-AzAccessToken', 'Get-AzRoleAssignment', 'New-AzRoleAssignment', 'Remove-AzRoleAssignment',
+        'Get-MhhLabUser', 'Invoke-MhhDeploymentWithRegionFallback', 'az', 'fab')) {
+    Set-Item -Path "function:$name" -Value ([scriptblock]::Create("`$arm.Forbidden.Add('$name')"))
 }
 
 function Invoke-Hook {
@@ -204,37 +355,128 @@ function Test-DashboardEntry {
 
 $baseParameters = @{
     DeploymentType      = 'resourcegroup'
-    SubscriptionId      = 'b3c4d5e6-0000-4000-8000-000000000003'
-    ResourceGroupName   = 'rg-foundations-lab-01'
+    SubscriptionId      = $labSubscription
+    ResourceGroupName   = $labGroup
     PreferredLocation   = @('swedencentral')
     AllowedEntraUserIds = @($labUser)
 }
 
-$fakeState.Context = [pscustomobject]@{ Tenant = [pscustomobject]@{ Id = $labTenant } }
+# The platform's starting point: the participant is Owner of the group and Reader of the subscription.
+Initialize-MockArm -Assignments @(
+    (ConvertTo-MockAssignment -Principal $labUser -Role $roles.Owner -Scope $groupScope),
+    (ConvertTo-MockAssignment -Principal $labUser -Role $roles.Reader -Scope $subscriptionScope),
+    (ConvertTo-MockAssignment -Principal $otherPrincipal -Role $roles.Owner -Scope $groupScope),
+    (ConvertTo-MockAssignment -Principal $platformPrincipal -Role $roles.Owner -Scope $subscriptionScope)
+)
 $run = Invoke-Hook -Parameters $baseParameters
-Write-Check ($null -eq $run.Failure -and (Test-DashboardEntry -Emitted $run.Emitted -Tenant $labTenant)) 'resourcegroup: exactly Lab tenant ID and Fabric portal, in order' -Detail "$($run.Failure)"
-Write-Check ($run.Warnings.Count -eq 0) 'resourcegroup: no warnings' -Detail ($run.Warnings -join '; ')
+Write-Check ($null -eq $run.Failure -and (Test-DashboardEntry -Emitted $run.Emitted -Tenant $labTenant)) 'platform start: emits exactly Lab tenant ID and Fabric portal, in order' -Detail "$($run.Failure)"
+Write-Check ((Get-MockRole -Principal $labUser -Scope $groupScope) -ceq 'Reader') 'platform start: the participant is Reader, not Owner, of the resource group' -Detail (Get-MockRole -Principal $labUser -Scope $groupScope)
+Write-Check ((Get-MockRole -Principal $labUser -Scope $subscriptionScope) -ceq 'Reader' -and
+    (Get-MockRole -Principal $otherPrincipal -Scope $groupScope) -ceq 'Owner' -and
+    (Get-MockRole -Principal $platformPrincipal -Scope $subscriptionScope) -ceq 'Owner') 'platform start: inherited assignments and other principals are left alone'
+Write-Check ($arm.CallsAtRefresh -eq 0 -and $arm.Unrefreshed -eq 0) 'platform start: Update-MhhToken runs before every Azure call' -Detail "refreshes: $($arm.TokenRefreshes), calls without one: $($arm.Unrefreshed)"
+Write-Check ((Test-OnlyGroupRoleCall) -and (Get-MockCallCount -Method DELETE) -eq 1 -and (Get-MockCallCount -Method PUT) -eq 1) 'platform start: every Azure call is a role-assignment call at the resource group' -Detail ($arm.Calls -join '; ')
+Write-Check ($run.Warnings.Count -eq 0) 'platform start: no warnings' -Detail ($run.Warnings -join '; ')
 
+Initialize-MockArm -Assignments @(foreach ($role in 'Owner', 'Contributor', 'UserAccessAdministrator', 'RbacAdministrator', 'StorageBlobDataReader') {
+        ConvertTo-MockAssignment -Principal $labUser -Role $roles[$role] -Scope $groupScope
+    })
+$run = Invoke-Hook -Parameters $baseParameters
+Write-Check ($null -eq $run.Failure -and (Get-MockRole -Principal $labUser -Scope $groupScope) -ceq 'Reader,StorageBlobDataReader' -and
+    (Get-MockCallCount -Method DELETE) -eq 4) 'elevated roles: removes Owner, Contributor, User Access Administrator and RBAC Administrator, nothing else' -Detail "$($run.Failure) $(Get-MockRole -Principal $labUser -Scope $groupScope)"
+
+Initialize-MockArm -Assignments @(
+    (ConvertTo-MockAssignment -Principal $labUser -Role $roles.Owner -Scope $subscriptionScope),
+    (ConvertTo-MockAssignment -Principal $labUser -Role $roles.Owner -Scope $groupScope)
+)
+$run = Invoke-Hook -Parameters $baseParameters
+Write-Check ($null -eq $run.Failure -and (Get-MockRole -Principal $labUser -Scope $subscriptionScope) -ceq 'Owner' -and
+    (Get-MockRole -Principal $labUser -Scope $groupScope) -ceq 'Reader' -and $run.Warnings.Count -eq 1 -and
+    $run.Warnings[0] -match 'inherits Owner') 'inherited Owner: left alone with a warning; the group assignment is still removed' -Detail ($run.Warnings -join '; ')
+
+Initialize-MockArm -Assignments @((ConvertTo-MockAssignment -Principal $labUser -Role $roles.Reader -Scope $groupScope))
+$run = Invoke-Hook -Parameters $baseParameters
+Write-Check ($null -eq $run.Failure -and (Test-DashboardEntry -Emitted $run.Emitted -Tenant $labTenant) -and
+    @($arm.Calls | Where-Object { $_ -notlike 'GET *' }).Count -eq 0) 'rerun: only reads, changes nothing and emits both entries' -Detail ($arm.Calls -join '; ')
+
+Initialize-MockArm -Assignments @(
+    (ConvertTo-MockAssignment -Principal $labUser -Role $roles.Reader -Scope $groupScope),
+    (ConvertTo-MockAssignment -Principal $labUser -Role $roles.Owner -Scope $groupScope)
+)
+$run = Invoke-Hook -Parameters $baseParameters
+Write-Check ($null -eq $run.Failure -and (Get-MockRole -Principal $labUser -Scope $groupScope) -ceq 'Reader' -and
+    (Get-MockCallCount -Method DELETE) -eq 1 -and (Get-MockCallCount -Method PUT) -eq 0) 'Owner granted again by the platform: removed again, Reader kept'
+
+Initialize-MockArm -Assignments @(
+    (ConvertTo-MockAssignment -Principal $labUser -Role $roles.Owner -Scope $groupScope),
+    (ConvertTo-MockAssignment -Principal $secondUser -Role $roles.Owner -Scope $groupScope)
+)
 $parameters = $baseParameters.Clone()
-$parameters.DeploymentType = 'subscription'
-$parameters.ResourceGroupName = ''
+$parameters.AllowedEntraUserIds = @("$labUser, $($secondUser.ToUpperInvariant())")
 $run = Invoke-Hook -Parameters $parameters
-Write-Check ($null -eq $run.Failure -and (Test-DashboardEntry -Emitted $run.Emitted -Tenant $labTenant)) 'subscription: the same two entries'
+Write-Check ($null -eq $run.Failure -and (Test-DashboardEntry -Emitted $run.Emitted -Tenant $labTenant) -and
+    (Get-MockRole -Principal $labUser -Scope $groupScope) -ceq 'Reader' -and
+    (Get-MockRole -Principal $secondUser -Scope $groupScope) -ceq 'Reader') 'two participants in one value: both become Readers' -Detail "$($run.Failure)"
 
-$parameters = $baseParameters.Clone()
-$parameters.AllowedEntraUserIds = @()
-$run = Invoke-Hook -Parameters $parameters
-Write-Check ($null -eq $run.Failure -and (Test-DashboardEntry -Emitted $run.Emitted -Tenant $labTenant) -and $run.Warnings.Count -eq 1) 'no participant IDs: warns and still emits both entries'
-
-$fakeState.Context = $null
+Initialize-MockArm -Assignments @((ConvertTo-MockAssignment -Principal $labUser -Role $roles.Owner -Scope $groupScope))
+$arm.Throttle = 2
 $run = Invoke-Hook -Parameters $baseParameters
-Write-Check ($run.Failure -match 'No Az context' -and $run.Emitted.Count -eq 0) 'no Az context: fails before emitting anything' -Detail "$($run.Failure)"
+Write-Check ($null -eq $run.Failure -and (Get-MockRole -Principal $labUser -Scope $groupScope) -ceq 'Reader' -and $arm.Sleeps.Count -eq 2 -and
+    ($arm.Sleeps | Measure-Object -Maximum).Maximum -le 62 -and $arm.Unrefreshed -eq 0) 'throttled (HTTP 429): retries with bounded backoff and a fresh token, then succeeds' -Detail "$($run.Failure) sleeps: $($arm.Sleeps -join ','), calls without a refresh: $($arm.Unrefreshed)"
 
-$fakeState.Context = [pscustomobject]@{ Tenant = [pscustomobject]@{ Id = 'not-a-tenant-id' } }
+Initialize-MockArm -Assignments @((ConvertTo-MockAssignment -Principal $labUser -Role $roles.Owner -Scope $groupScope))
+$arm.DeleteMode = 'Ignore'
 $run = Invoke-Hook -Parameters $baseParameters
-Write-Check ($run.Failure -match 'No Az context' -and $run.Emitted.Count -eq 0) 'malformed tenant ID: fails before emitting anything' -Detail "$($run.Failure)"
+Write-Check ($run.Failure -match 'still has an elevated role' -and $run.Emitted.Count -eq 0 -and (Get-MockCallCount -Method PUT) -eq 0 -and
+    $arm.Sleeps.Count -eq 11 -and @($arm.Sleeps | Where-Object { $_ -ne 5 }).Count -eq 0 -and $arm.Unrefreshed -eq 0) 'Owner still assigned after the delete: fails after a bounded wait with a fresh token per check, before emitting anything' -Detail "$($run.Failure) sleeps: $($arm.Sleeps.Count), calls without a refresh: $($arm.Unrefreshed)"
 
-Write-Check ($fakeState.Forbidden.Count -eq 0) 'no Azure, Fabric or platform deployment call in any run' -Detail ($fakeState.Forbidden -join ', ')
+Initialize-MockArm -Assignments @((ConvertTo-MockAssignment -Principal $labUser -Role $roles.Owner -Scope $groupScope))
+$arm.DeleteMode = 'Forbidden'
+$run = Invoke-Hook -Parameters $baseParameters
+Write-Check ($run.Failure -match 'Could not remove Owner .*HTTP 403' -and $run.Emitted.Count -eq 0) 'Owner removal refused (HTTP 403): fails before emitting anything' -Detail "$($run.Failure)"
+
+Initialize-MockArm -Assignments @((ConvertTo-MockAssignment -Principal $labUser -Role $roles.Owner -Scope $groupScope))
+$arm.PutConflict = $true
+$run = Invoke-Hook -Parameters $baseParameters
+Write-Check ($null -eq $run.Failure -and (Test-DashboardEntry -Emitted $run.Emitted -Tenant $labTenant) -and
+    (Get-MockRole -Principal $labUser -Scope $groupScope) -ceq 'Reader') 'Reader created concurrently (HTTP 409 RoleAssignmentExists): treated as done' -Detail "$($run.Failure)"
+
+foreach ($type in 'subscription', 'resourcegroup-with-subscriptionowner') {
+    Initialize-MockArm -Assignments @((ConvertTo-MockAssignment -Principal $labUser -Role $roles.Owner -Scope $groupScope))
+    $parameters = $baseParameters.Clone()
+    $parameters.DeploymentType = $type
+    $run = Invoke-Hook -Parameters $parameters
+    Write-Check ($run.Failure -match "supports only deploymentType 'resourcegroup'" -and $run.Emitted.Count -eq 0 -and $arm.Calls.Count -eq 0 -and
+        $arm.TokenRefreshes -eq 0 -and $arm.ContextReads -eq 0) "${type}: refused before any Azure call" -Detail "$($run.Failure)"
+}
+
+$inputCases = @(
+    @{ Name = 'no participant IDs'; Key = 'AllowedEntraUserIds'; Value = @(); Pattern = 'must contain' },
+    @{ Name = 'malformed participant ID'; Key = 'AllowedEntraUserIds'; Value = @('not-a-guid'); Pattern = 'not an Entra object ID' },
+    @{ Name = 'no resource group name'; Key = 'ResourceGroupName'; Value = ''; Pattern = 'requires the participant' },
+    @{ Name = 'malformed subscription ID'; Key = 'SubscriptionId'; Value = 'not-a-guid'; Pattern = 'is not a subscription ID' }
+)
+foreach ($case in $inputCases) {
+    Initialize-MockArm
+    $parameters = $baseParameters.Clone()
+    $parameters[$case.Key] = $case.Value
+    $run = Invoke-Hook -Parameters $parameters
+    Write-Check ($run.Failure -match $case.Pattern -and $run.Emitted.Count -eq 0 -and $arm.Calls.Count -eq 0 -and $arm.TokenRefreshes -eq 0) "$($case.Name): fails before any Azure call" -Detail "$($run.Failure)"
+}
+
+$contextCases = @(
+    @{ Name = 'no Az context'; Context = $null },
+    @{ Name = 'malformed tenant ID'; Context = [pscustomobject]@{ Tenant = [pscustomobject]@{ Id = 'not-a-tenant-id' } } }
+)
+foreach ($case in $contextCases) {
+    Initialize-MockArm -Assignments @((ConvertTo-MockAssignment -Principal $labUser -Role $roles.Owner -Scope $groupScope))
+    $arm.Context = $case.Context
+    $run = Invoke-Hook -Parameters $baseParameters
+    Write-Check ($run.Failure -match 'No Az context' -and $run.Emitted.Count -eq 0 -and $arm.Calls.Count -eq 0) "$($case.Name): fails before any Azure call" -Detail "$($run.Failure)"
+}
+
+Write-Check ($arm.Forbidden.Count -eq 0) 'no deployment, Microsoft Graph or Fabric call in any run' -Detail ($arm.Forbidden -join ', ')
+Remove-Item -Path function:Start-Sleep
 
 # ------------------------------------------------------------------
 Write-Host "`n4. installCopilot.ps1" -ForegroundColor Cyan
@@ -320,30 +562,58 @@ else {
     }
 
     # Whole runs. winget and Start-Process are mocks; node, npm, copilot and pwsh are fake commands.
+    # They run a copy of the installer whose saved Machine and User PATH reads come from variables
+    # that the winget mock updates, as a real install updates the saved PATH.
+    $seams = [ordered]@{
+        '[Environment]::GetEnvironmentVariable("Path", "Machine")' = '$env:MOCK_SAVED_MACHINE_PATH'
+        '[Environment]::GetEnvironmentVariable("Path", "User")'    = '$env:MOCK_SAVED_USER_PATH'
+    }
+    $seamedSource = Get-Content -Raw -LiteralPath $installerPath
+    $seamsFound = $true
+    foreach ($seam in $seams.Keys) {
+        if ([regex]::Matches($seamedSource, [regex]::Escape($seam)).Count -ne 1) { $seamsFound = $false }
+        $seamedSource = $seamedSource.Replace($seam, $seams[$seam])
+    }
+    Write-Check $seamsFound 'whole runs: the installer reads the saved Machine and User PATH once each'
+    $seamedRoot = Join-Path ([IO.Path]::GetTempPath()) ('foundations-seamed-' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Force -Path $seamedRoot
+    $seamedInstaller = Join-Path $seamedRoot 'installCopilot.ps1'
+    Set-Content -LiteralPath $seamedInstaller -Value $seamedSource -NoNewline
+
     $installerState = @{
-        ExitCodes    = @{}
-        WinGetCalls  = [System.Collections.Generic.List[string]]::new()
-        Started      = [System.Collections.Generic.List[object]]::new()
-        ProgramFiles = ''
-        LocalAppData = ''
+        ExitCodes      = @{}
+        WinGetCalls    = [System.Collections.Generic.List[string]]::new()
+        AllWinGetCalls = [System.Collections.Generic.List[string]]::new()
+        Started        = [System.Collections.Generic.List[object]]::new()
+        ProgramFiles   = ''
+        LocalAppData   = ''
+    }
+    function Add-MockSavedPath {
+        param([string]$Directory)
+        $env:MOCK_SAVED_MACHINE_PATH = (@($env:MOCK_SAVED_MACHINE_PATH, $Directory) | Where-Object { $_ }) -join [IO.Path]::PathSeparator
     }
     Set-Item -Path function:winget.exe -Value {
         $action = [string]$args[0]
         $id = [string]$args[[array]::IndexOf($args, '--id') + 1]
         $installerState.WinGetCalls.Add("$action $id")
+        $installerState.AllWinGetCalls.Add("$action $id")
         $code = 0
         if ($installerState.ExitCodes.ContainsKey("$action $id")) { $code = $installerState.ExitCodes["$action $id"] }
         if ($code -eq 0 -and $action -eq 'install') {
             switch ($id) {
                 'OpenJS.NodeJS.24' {
-                    Write-FakeCommand -Path (Join-Path (Join-Path $installerState.ProgramFiles 'nodejs') 'node.exe') -Output 'v24.22.3'
-                    Write-FakeCommand -Path (Join-Path (Join-Path $installerState.ProgramFiles 'nodejs') 'npm.cmd') -Output '11.6.2'
+                    $nodeDirectory = Join-Path $installerState.ProgramFiles 'nodejs'
+                    Write-FakeCommand -Path (Join-Path $nodeDirectory 'node.exe') -Output 'v24.22.3'
+                    Write-FakeCommand -Path (Join-Path $nodeDirectory 'npm.cmd') -Output '11.6.2'
+                    Add-MockSavedPath -Directory $nodeDirectory
                 }
                 'GitHub.Copilot' {
                     Write-FakeCommand -Path (Join-Path (Join-Path $installerState.LocalAppData 'GitHubCopilotCLI') 'copilot.exe') -Output '1.0.116'
                 }
                 'Microsoft.PowerShell' {
-                    Write-FakeCommand -Path (Join-Path (Join-Path (Join-Path $installerState.ProgramFiles 'PowerShell') '7') 'pwsh.exe')
+                    $pwshDirectory = Join-Path (Join-Path $installerState.ProgramFiles 'PowerShell') '7'
+                    Write-FakeCommand -Path (Join-Path $pwshDirectory 'pwsh.exe')
+                    Add-MockSavedPath -Directory $pwshDirectory
                 }
             }
         }
@@ -351,7 +621,12 @@ else {
     }
     Set-Item -Path function:Start-Process -Value {
         param($FilePath, $WorkingDirectory, $ArgumentList)
-        $installerState.Started.Add([pscustomobject]@{ FilePath = $FilePath; WorkingDirectory = $WorkingDirectory; ArgumentList = @($ArgumentList) })
+        $installerState.Started.Add([pscustomobject]@{
+                FilePath         = $FilePath
+                WorkingDirectory = $WorkingDirectory
+                ArgumentList     = @($ArgumentList)
+                Path             = $env:PATH
+            })
     }
 
     function Invoke-InstallerScenario {
@@ -377,15 +652,19 @@ else {
         $env:PATH = $scenarioBin
         $env:LOCALAPPDATA = $installerState.LocalAppData
         $env:ProgramFiles = $installerState.ProgramFiles
+        $env:MOCK_SAVED_MACHINE_PATH = ''
+        $env:MOCK_SAVED_USER_PATH = ''
         try {
             $global:LASTEXITCODE = 0
-            $output = (& $installerPath *>&1 | ForEach-Object { "$_" }) -join "`n"
+            $output = (& $seamedInstaller *>&1 | ForEach-Object { "$_" }) -join "`n"
             $exitCode = $LASTEXITCODE
         }
         finally {
             $env:PATH = $saved.Path
             $env:LOCALAPPDATA = $saved.LocalAppData
             $env:ProgramFiles = $saved.ProgramFiles
+            $env:MOCK_SAVED_MACHINE_PATH = ''
+            $env:MOCK_SAVED_USER_PATH = ''
             Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
         }
         return [pscustomobject]@{
@@ -409,6 +688,9 @@ else {
     Write-Check ($calls -ceq 'install OpenJS.NodeJS.24, install GitHub.Copilot') 'fresh machine: installs Node.js 24 and Copilot CLI, nothing else' -Detail $calls
     Write-Check (Test-Completed -Run $run -CopilotPath (Join-Path (Join-Path (Join-Path $run.Root 'LocalAppData') 'GitHubCopilotCLI') 'copilot.exe')) 'fresh machine: completes and opens Copilot from the MSI location'
     Write-Check ($run.Output -match 'Node\.js version: v24\.22\.3' -and $run.Output -match 'npm version: 11\.6\.2') 'fresh machine: verifies the installed Node.js and npm'
+    $startedPath = @()
+    if ($run.Started.Count -eq 1) { $startedPath = @($run.Started[0].Path -split [regex]::Escape([IO.Path]::PathSeparator)) }
+    Write-Check ($startedPath -contains (Join-Path (Join-Path $run.Root 'ProgramFiles') 'nodejs') -and $startedPath -contains (Join-Path $run.Root 'bin')) 'fresh machine: Copilot opens with the refreshed PATH, which has the new Node.js' -Detail ($startedPath -join ' ')
 
     $run = Invoke-InstallerScenario -NodeVersion 'v24.11.0' -CopilotOnPath -ExitCodes @{ 'upgrade GitHub.Copilot' = [Convert]::ToInt32('8A150014', 16) }
     $calls = $run.WinGetCalls -join ', '
@@ -444,9 +726,10 @@ else {
     $installedPwsh = Join-Path (Join-Path (Join-Path (Join-Path $run.Root 'ProgramFiles') 'PowerShell') '7') 'pwsh.exe'
     Write-Check ($calls -like 'install Microsoft.PowerShell,*' -and $run.Started.Count -eq 1 -and $run.Started[0].FilePath -ceq $installedPwsh) 'PowerShell 7 missing: installs it and finds it in the same session' -Detail $calls
 
-    Write-Check (-not ($installerState.WinGetCalls -like '*OpenJS.NodeJS.LTS*') -and -not ($installerState.WinGetCalls -contains 'upgrade Microsoft.PowerShell')) 'never uses OpenJS.NodeJS.LTS, never updates PowerShell 7 from inside PowerShell 7'
+    Write-Check (-not ($installerState.AllWinGetCalls -like '*OpenJS.NodeJS.LTS*') -and -not ($installerState.AllWinGetCalls -contains 'upgrade Microsoft.PowerShell')) 'no run uses OpenJS.NodeJS.LTS or updates PowerShell 7 from inside PowerShell 7' -Detail ($installerState.AllWinGetCalls -join ', ')
 
     Remove-Item -Path function:winget.exe, function:Start-Process
+    Remove-Item -LiteralPath $seamedRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # ------------------------------------------------------------------
