@@ -90,7 +90,7 @@ function Get-RefreshedPath {
     param(
         [string]$MachinePath = [Environment]::GetEnvironmentVariable("Path", "Machine"),
         [string]$UserPath = [Environment]::GetEnvironmentVariable("Path", "User"),
-        [string]$SessionPath = $env:Path
+        [string]$SessionPath = $env:PATH
     )
 
     $separator = [IO.Path]::PathSeparator
@@ -174,7 +174,7 @@ if (-not $pwshPath) {
 
     $null = Confirm-WinGetResult -ExitCode $LASTEXITCODE -Action install -Label "PowerShell 7"
 
-    $env:Path = Get-RefreshedPath
+    $env:PATH = Get-RefreshedPath
     $pwshPath = Find-PwshPath
 }
 
@@ -373,7 +373,7 @@ else {
 Write-Host ""
 Write-Host "Checking Copilot executable..." -ForegroundColor Yellow
 
-$env:Path = Get-RefreshedPath
+$env:PATH = Get-RefreshedPath
 $copilotPath = Find-CopilotPath
 
 if (-not $copilotPath) {

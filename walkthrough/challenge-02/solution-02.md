@@ -37,8 +37,8 @@ blanket approvals.
 | Python virtual environment | For Fabric-related Python packages |
 | Fabric CLI (`fab`) | `py -3.13 -m pip install --upgrade ms-fabric-cli`, **outside** the virtual environment, so `fab` works in every terminal |
 | Rayfin CLI | Not installed: each later lab installs it in its project as a dev dependency. Copilot only checks Node.js 20, 22 or 24, npm and npx. No Docker. |
-| Azure Skills and the Microsoft Foundry skill, with Azure and Foundry MCP servers | `copilot plugin marketplace add microsoft/azure-skills`, `copilot plugin install azure@azure-skills` |
-| Skills for Fabric | `copilot plugin marketplace add microsoft/skills-for-fabric`, `copilot plugin install fabric-skills@fabric-collection`, `copilot plugin install powerbi-authoring@fabric-collection` |
+| Azure Skills, including the Microsoft Foundry skill, and the Azure MCP server, which includes the Foundry tools | `copilot plugin marketplace add microsoft/azure-skills`, `copilot plugin install azure@azure-skills` |
+| Skills for Fabric, with the FabricIQ, powerbi-modeling-mcp and fabric-sqlendpoint MCP servers | `copilot plugin marketplace add microsoft/skills-for-fabric`, `copilot plugin install fabric-skills@fabric-collection`, `copilot plugin install powerbi-authoring@fabric-collection` |
 | Rayfin getting-started skill | `copilot plugin marketplace add microsoft/rayfin`, `copilot plugin install rayfin@rayfin-skills` |
 | Microsoft Learn MCP server | `copilot mcp add --transport http microsoft-learn https://learn.microsoft.com/api/mcp`, if missing |
 | GitHub MCP server | Built into Copilot CLI; Copilot only checks it |
@@ -58,7 +58,10 @@ the sign-in state and the skills and MCP servers it found, followed by a reminde
 
 - `/skills list` includes skills from the Azure, Fabric and Rayfin plugins, such as
   `microsoft-foundry`, `spark-cli` and `rayfin-getting-started`.
-- `/mcp list` shows the GitHub, Microsoft Learn, Azure and Foundry MCP servers connected.
+- `/mcp list` shows the GitHub, Microsoft Learn and Azure MCP servers connected. The Azure
+  Skills plugin configures no separate Foundry MCP server, although Microsoft Learn's Foundry
+  skill page still mentions one: the Foundry tools are part of the Azure MCP server. The Fabric
+  MCP servers may not be connected yet; Foundations doesn't use them.
 - `/allow-all show` reports that allow-all is off.
 
 ## Common failures

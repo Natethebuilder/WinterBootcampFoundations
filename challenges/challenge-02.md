@@ -84,7 +84,9 @@ Type the `/` commands into Copilot CLI, not into PowerShell.
   explains anything still open.
 - `/skills list` includes skills from the Azure, Fabric and Rayfin plugins, for example
   `microsoft-foundry`, `spark-cli` and `rayfin-getting-started`.
-- `/mcp list` shows the GitHub, Microsoft Learn, Azure and Foundry MCP servers connected.
+- `/mcp list` shows the GitHub, Microsoft Learn and Azure MCP servers connected. The Azure MCP
+  server includes the Microsoft Foundry tools. Skills for Fabric also adds Fabric MCP servers,
+  such as FabricIQ: Foundations doesn't use them, so don't worry if they aren't connected yet.
 - `/allow-all show` reports that YOLO is off.
 
 ## If blocked

@@ -9,7 +9,7 @@ Your machine is ready for the rest of the Winter Bootcamp. You have:
 - GitHub Copilot CLI, signed in with your GitHub account;
 - PowerShell 7, Node.js 24, Git, Python 3.13, Azure CLI, GitHub CLI and the Fabric CLI;
 - skills for Azure, Microsoft Foundry, Fabric, Power BI and Rayfin, and the GitHub, Microsoft
-  Learn, Azure and Foundry MCP servers;
+  Learn and Azure MCP servers;
 - Azure CLI and the Fabric CLI signed in with your lab account, in the lab tenant.
 
 You have also seen the building blocks of agentic engineering at work: Copilot, an **agent**,

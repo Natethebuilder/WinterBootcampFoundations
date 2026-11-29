@@ -29,7 +29,7 @@ the bootcamp.
 |---|---|
 | Agent | GitHub Copilot CLI |
 | Skills | Azure Skills (including the Microsoft Foundry skill), Skills for Fabric, Rayfin |
-| MCP servers | GitHub, Microsoft Learn, Azure and Foundry |
+| MCP servers | GitHub, Microsoft Learn and Azure, which includes the Microsoft Foundry tools |
 | CLIs | Azure CLI, GitHub CLI, Fabric CLI; Rayfin runs per project in later labs |
 
 ## MicroHack context
